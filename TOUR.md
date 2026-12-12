@@ -1,6 +1,6 @@
 # A tour of hyacinth
 
-hyacinth is a systems language with no garbage collector. It's meant to do anything Rust can do (kernels, servers, SIMD, calling C) without making you fight it in everyday code. Most of the hard parts happen out of sight: the compiler decides whether a value is moved or copied, which errors a function can throw, and whether a refcount needs to be atomic. When something does cost you, it shows up in the code or in a compiler report.
+hyacinth is a systems language with no garbage collector. Functions borrow arguments for reading by default. Use `mut` to change one or `take` to own it. The compiler checks how long a borrow can live, and you write `.copy()` when you want an independent copy of a buffer. The same rules apply in a loop, in a callback and across a group of tasks.
 
 This tour teaches the language from the top down, using the spec in [`example.hyc`](example.hyc). The cheat sheet at the top of that file is the full reference. This page explains the ideas behind it.
 
@@ -21,13 +21,13 @@ This tour teaches the language from the top down, using the spec in [`example.hy
 9. [Optionals and errors](#9-optionals-and-errors)
 10. [Pattern matching](#10-pattern-matching)
 11. [How values behave: moves, copies, cleanup](#11-how-values-behave-moves-copies-cleanup)
-12. [Views: borrowing without copying](#12-views-borrowing-without-copying)
-13. [Sharing one thing between many places](#13-sharing-one-thing-between-many-places)
+12. [Borrowing with pointers and slices](#12-borrowing-with-pointers-and-slices)
+13. [Trees and shared ownership](#13-trees-and-shared-ownership)
 14. [Generics, interfaces, iterators](#14-generics-interfaces-iterators)
 15. [Comptime and attributes](#15-comptime-and-attributes)
 16. [Concurrency](#16-concurrency)
 17. [Tests and benchmarks](#17-tests-and-benchmarks)
-18. [Going faster: levels 1 to 3](#18-going-faster-levels-1-to-3)
+18. [Going faster](#18-going-faster)
 19. [Packages, visibility, tooling](#19-packages-visibility-tooling)
 20. [Putting it together](#20-putting-it-together)
 
@@ -142,7 +142,7 @@ let magic = b"\x89PNG"         // a []byte
 let space = b' '               // one byte
 ```
 
-`s.split(sep)` and `s.lines()` give you views into the original string, so they don't allocate for each piece.
+`s.split(sep)` and `s.lines()` yield borrowed strings (`*str`). Walking the pieces requires no allocation per piece.
 
 ---
 
@@ -156,12 +156,12 @@ let pair = (1, "a")                        // a tuple. pair.1 is "a"
 ```
 
 - `xs.len` is a read-only **field**, not a method.
-- `xs[i]` indexes from 0. `xs[1..]` and `xs[a..b]` are **slices**: views into the list, not copies.
-- Reading a map gives you an optional, because a missing key is ordinary data, not a bug:
+- `xs[i]` indexes from 0. A slice such as `xs[1..]` borrows part of a list. A slice of a `[]T` has type `*[]T` and a slice of a `str` has type `*str`.
+- A map lookup gives `none` if the key is missing. It returns `?V` for plain values and `?*V` for other entries, so looking up a buffer borrows it.
 
 ```hyacinth
 let gifs = byType["gif"] ?? 0     // none if missing, so fall back to 0
-byType["webp"] += 1               // op= on a missing key starts from the zero value
+byType["webp"] += 1               // starts from zero if the value type has a valid zero
 ```
 
 ---
@@ -243,7 +243,7 @@ var a = [1, 2, 3]
 bump(mut a, 10)                      // the call site says this call may change a
 ```
 
-For a plain borrow, the compiler decides whether to pass a copy or a pointer. A `mut` argument can't also be reached through another argument of the same call, so `f(mut a, a)` is a compile error. The upside is that the compiler can promise LLVM that parameters never overlap, which lets loops vectorize.
+A read-only borrow can share its source with other readers. The compiler can pass a small plain value in a register. A `mut` argument needs exclusive access, so `f(mut a, a)` is a compile error. When the compiler knows a write can't affect another argument, it can optimize loops over the two buffers independently.
 
 ### Defaults and named arguments
 
@@ -276,7 +276,25 @@ fn map(f fn(T) U)          // f is only used during the call
 fn onClick(take f fn())    // f is kept: it escapes
 ```
 
-A closure that doesn't escape is inlined, borrows what it uses, and can change local variables. A closure that escapes owns everything it captures, so it can't change the locals it came from. If it needs state that lasts between calls, capture a `shared mut` ([§13](#13-sharing-one-thing-between-many-places)).
+A callback used only during a call can borrow and change local variables. An escaping closure takes ownership of its captures. Owned values move in, plain values copy, and a borrowed buffer needs an explicit `.copy()` if the closure must own it.
+
+A closure can change state it owns. Each call to `makeCounter` creates a separate counter.
+
+```hyacinth
+fn makeCounter() fn() int {
+    var n = 0
+    return () => {
+        n += 1
+        return n
+    }
+}
+
+var next = makeCounter()
+print(next())    // 1
+print(next())    // 2
+```
+
+Calling a closure that changes its captures requires exclusive access, so bind it with `var`. Assigning it to another variable moves the closure and its state together. Passing it to a function that calls it mutably uses `mut`. The counter needs no shared handle.
 
 ---
 
@@ -300,12 +318,12 @@ pub struct Point {
 }
 ```
 
-- A type's methods go **in its body**, so there's one place to look for them.
+- A type's methods go **in its body**. To work with a type from another package, write a package function.
 - `mut self` methods don't need `mut` at the call site: `p.scale(2)`.
 - Operators are methods, written `fn +(self, o T) T`. If you define `<`, the type gets all four comparisons.
 - The compiler orders fields in memory to waste the least space. The order you write them in is for people.
 
-Fields can have defaults. Any field you leave out of a literal gets its default, or its zero value if it has none:
+An omitted field uses its declared default, then its type's zero value if there is one. Otherwise the field is required. For example, `*T` has no zero value, while `?*T` defaults to `none`. The same rule applies to zero-filled arrays and missing keys in map updates.
 
 ```hyacinth
 struct JpegEncoder {
@@ -326,19 +344,28 @@ Stats{}                       // every field at its default or zero
 
 When a struct literal appears in an `if`, `for`, `while` or `match` header, it needs parentheses: `if p == (.{x: 1}) { }`.
 
-### Composition with `use`
+### Composition
 
-`use` lifts another struct's fields and methods onto this one:
+Store a value in a field and follow its name to reach its data and methods.
 
 ```hyacinth
+pub struct Size {
+    pub w int
+    pub h int
+
+    pub fn area(self) int => self.w * self.h
+}
+
 pub struct Image {
-    use size Size             // image.w, image.h and image.area() all work
+    pub size   Size
     pub format Format
     pub pixels []byte
 }
+
+let pixels = image.size.area()
 ```
 
-The struct's own names win over lifted ones. If two lifted names clash, you only get an error at the place you use that name, and you pick one by writing the full path (`image.size.w`). Lifted methods count toward interfaces too.
+Only methods declared on `Image` count toward the interfaces it satisfies. You can expose an operation on the outer type by writing a method that calls `self.size.area()`.
 
 ### Enums
 
@@ -385,7 +412,7 @@ let u = UserId("jerren")
 let i = ImageId("a8f3c2")
 deleteImage(u, i)          // ✓
 deleteImage(i, u)          // ✗ expected UserId, got ImageId
-let raw = str(u)           // converting is explicit and free
+let raw = str(u)           // moves the string into raw without copying its bytes
 ```
 
 A named type keeps its base type's methods (`u.len` works). Bare literals take on the named type wherever it's expected, so `deleteImage("jerren", "a8f3c2")` works. That means the check protects you from mixing up *values*, not literals.
@@ -406,10 +433,13 @@ type Port u16 in 1..=65535
 
 let https = Port(443)                        // a constant: checked at compile time
 let bad   = Port(0)                          // ✗ compile error
-let port  = try Port(os.env("PORT")?.parseInt() ?? 8080)   // runtime: gives ^Port
+let setting = os.env("PORT") ?? "8080"
+let port = try Port(setting.parseInt())          // malformed or out-of-range input fails
 ```
 
-Once a value is a `Hour`, the compiler knows its range wherever it goes. `counts[u.hour]` on a `[24]int` needs no bounds check, and a `?Hour` is still 1 byte, because `none` is stored in a value a Hour can never hold.
+Once a value is an `Hour`, the compiler knows its range. Indexing a `[24]int` with `counts[u.hour]` needs no bounds check. A `?Hour` is still one byte because `none` fits in an unused value.
+
+`Port` excludes zero, so an omitted `port Port` field needs a declared default such as `port Port = 8080`. The compiler rejects `[4]Port{}` for the same reason.
 
 ### Types that keep rules
 
@@ -422,10 +452,10 @@ pub struct Email {
     pub fn parse(s str) EmailError^Email {
         let (user, domain) = s.splitOnce("@") ?? throw .invalid
         if user.len == 0 || !domain.contains(".") { throw .invalid }
-        return .{value: s}
+        return .{value: s.copy()}             // Email owns its text
     }
 
-    pub fn text(self) str => self.value
+    pub fn text(self) *str => &self.value
 }
 ```
 
@@ -450,7 +480,7 @@ if let some(f) = sniff(data) { print("format: {f}") }
 let f = sniff(data) ?? return                                   // unwrap, or leave the function
 ```
 
-`return`, `throw`, `break` and `continue` are expressions, so the fallback after `??` can be a way out of the function or loop.
+`??` handles only `none`. Its fallback can be a value or an expression that leaves the function or loop, such as `return`, `throw`, `break` or `continue`.
 
 When there's a value `T` can never hold, `none` is stored there, so the optional costs no extra bytes. A `?shared T` is one pointer, and a `?Hour` is one byte.
 
@@ -463,6 +493,7 @@ pub error UploadError {
     empty                "File was empty."
     tooLarge(size int)   "File was too large ({size / MB} MB, max {MAX_UPLOAD / MB} MB)."
     badFormat            "Unrecognized image format."
+    noFile               "No file was uploaded."
     unreadable(path str, cause Error)  "Couldn't read {path}."
 }
 ```
@@ -473,25 +504,22 @@ A field of type `Error` holds the **cause**. When you print the error, the cause
 
 ```hyacinth
 fn decodeUpload(data []byte) ^Image {
-    if data.len == 0         { throw .empty }
-    if data.len > MAX_UPLOAD { throw .tooLarge(data.len) }
-    let format = sniff(data) ?? throw .badFormat
+    if data.len == 0         { throw UploadError.empty }
+    if data.len > MAX_UPLOAD { throw UploadError.tooLarge(data.len) }
+    let format = sniff(data) ?? throw UploadError.badFormat
     return try img.decode(data, format)
 }
 ```
 
-`^Image` means "an Image, or an error". You don't list the errors: the compiler works out the set from the body (here, `UploadError | img.DecodeError`).
+`^Image` means an `Image` or any error. It works in a return type, a callback, an interface, a field or a channel. For example, `chan[^Image]` carries successes and failures together.
 
-The error types, from most specific to least:
+| type | meaning |
+|---|---|
+| `^T` | a `T` or any error, short for `Error^T` |
+| `E^T` | a `T` or an error from the declared type `E` |
+| `Error` | an error by itself, for example a cause |
 
-| type | meaning | where it goes |
-|---|---|---|
-| `^T` | a T, or one of the errors inferred from the code | a function's return type, or a fn-type param |
-| `E^T` | a T, or an error of type `E` | anywhere |
-| `Error^T` | a T, or any error at all | interface methods, fields, channels |
-| `Error` | any error by itself | holding one, e.g. as a cause |
-
-A bare `^T` needs code to infer from. In an interface method, a field or a channel there's no code, so a bare `^T` there is a compile error. Use `Error^T` or `E^T` instead. An inferred `^T` fits anywhere an `Error^T` is wanted.
+Use `E^T` when callers should be able to handle a fixed set of cases. Then `throw .invalid` can take its type from the signature, as in `Email.parse`. With `^T`, spell out `throw UploadError.empty`. The compiler can use a narrower set internally without changing the public signature.
 
 ### Handling errors
 
@@ -499,9 +527,9 @@ A bare `^T` needs code to infer from. In an interface method, a field or a chann
 |---|---|
 | `try f()` | if `f` fails, return its error from this function |
 | `f() catch e { ... }` | if it fails, run the block, with the error as `e` |
-| `f() ?? v` | if it fails (or is `none`), use `v` instead |
+| `f() catch { v }` | use a fallback when the error itself doesn't matter |
 | `f() note "msg"` | if it fails, attach a note to the error as it passes through |
-| `throw .x` | fail with error `x` |
+| `throw UploadError.empty` | fail with a specific error |
 
 ```hyacinth
 let data = io.readFile(path) catch e {
@@ -509,7 +537,8 @@ let data = io.readFile(path) catch e {
     return
 }
 
-let retries = os.env("RETRIES")?.parseInt() ?? 3      // ?? covers the none AND the parse error
+let raw = os.env("RETRIES") ?? "3"       // missing setting
+let retries = raw.parseInt() catch { 3 } // explicitly forgive invalid input
 
 fn readUpload(path str) ^Image =>
     try decodeUpload(io.readFile(path)) note "reading {path}"
@@ -519,16 +548,16 @@ The rules:
 
 - **One `try` covers the whole expression.** `try g(f())` is enough, because a `try` already covers every failing call inside it. The `try` stops at a block, though: `try scope { try f() }` is fine.
 - **Errors leave a function only through `try` and `throw`.** `return` takes the plain value, so you write `return try f()`, never `return f()`. The same goes for `=>` bodies and closures: `e => try e.encode(i)`.
-- **You can't ignore a `^T`.** Leaving one unused is a compile error. Passing one along as a value is fine: `results <- makeThumb(..)`.
-- **There's no bare `catch { }`.** If you don't need the error, that's what `??` is for.
+- **You can't ignore a `^T`.** Handle it with `catch` or `match`, propagate it with `try`, or pass it along as a result value, as in `results <- makeThumb(..)`.
+- **Absence and failure are separate.** `let item = (try lookup(key)) ?? return` first propagates a failure from `^?Item`, then handles a missing item.
 - When callers need to *match* on what went wrong, wrap the error in your own variant instead of adding a note:
 
 ```hyacinth
 fn readBytes(path str) UploadError^[]byte =>
-    io.readFile(path) catch e { throw .unreadable(path, e) }
+    io.readFile(path) catch e { throw .unreadable(path.copy(), e) }
 ```
 
-**What errors cost:** a `^T` is a tag stored next to the value, returned in registers when it's small, the same as Rust's `Result`. A `note` only allocates when an error actually happens.
+A result carries a tag and either a value or an error. Small results can be returned in registers. A `note` only allocates on failure.
 
 ### Panics are for bugs
 
@@ -589,43 +618,43 @@ fn status(res UploadError^?Thumb) str => match res {
 
 `if let` takes the same patterns: `if let .resize{width, ..} = job { return width }`.
 
-When you match on errors from "any error", or from another project's `pub` function, you can't list every error, so you need an `err(e)` arm.
+When matching on `^T`, include a fallback such as `err(e)` for unfamiliar errors. With `E^T` you can cover every variant of `E` explicitly.
 
 ---
 
 ## 11. How values behave: moves, copies, cleanup
 
-This section covers what Rust's borrow checker and C++'s copy rules are for, and it's short on purpose.
+**Each ordinary value has one owner.** You can lend it to a function, give it away, or ask for a copy. The compiler never silently clones a string, list, map or a struct containing one.
 
-**Every value has one owner.** There's no garbage collector, no hidden refcount, and no copy-on-write.
+**Plain values copy freely.** Numbers, bools and aggregates built only from plain values can be copied by value. Copying a read-only pointer copies the address. Copying a shared handle keeps another reference to the same object ([§13](#13-trees-and-shared-ownership)).
 
-**Plain values copy freely.** These are numbers, bools, and structs, tuples, enums and arrays built only from those (no heap memory and no `drop`). Handles (`shared`, `locked`, `Sender`, ...) also copy freely: copying a handle bumps its refcount.
+**Giving away an owned value moves it.** This applies to assignment, a `take` argument, a field, a channel send and a return.
 
-**Everything else** (a `str`, a list, a map, anything that holds one, anything with a `drop`) follows two rules:
+```hyacinth
+let image = Image{size: .{w: 800, h: 600}, format: .png, pixels: []}
+archive(image)        // fn archive(take image Image)
+print(image.size.w)   // ✗ image moved into archive
+                      //   use archive(image.copy()) to keep the original
+```
 
-1. **Giving away something you own moves it.** That covers `let b = a`, a `take` param, storing in a field, sending on a channel, and returning. Using the value afterwards is a compile error that points at the move:
+**A borrow gives access.** A plain parameter, an item in a loop over a list, and `xs[i]` borrow their source. To make a new owner, write `.copy()`. Passing a borrowed buffer to a `take` parameter without copying it is a compile error.
 
-   ```hyacinth
-   let image = Image{size: .{w: 800, h: 600}, format: .png, pixels: []}
-   archive(image)        // fn archive(take image Image): moved in, zero copies
-   print(image.w)        // ✗ `image` was moved into `archive` above
-                         //   help: `archive(image.copy())` to keep using it
-   ```
+```hyacinth
+fn firstPngCopy(paths []str) ?str {
+    let path = firstPng(paths) ?? return none
+    return path.copy()
+}
+```
 
-2. **Storing something you only borrow copies it, right there.** A borrowed value is a param, a loop item, `xs[i]`, or a view:
+Here `firstPng` returns a borrowed path ([§12](#12-borrowing-with-pointers-and-slices)). Call it directly if you only need to read the path. If you already own a buffer and only need the first `n` items, shorten it in place and move it out.
 
-   ```hyacinth
-   fn firstPng(paths []str) ?str {
-       for p in paths {
-           if p.endsWith(".png") { return p }   // p is borrowed, so returning it copies it
-       }
-       return none
-   }
-   ```
-
-   That's the same work as Rust's `.clone()`, but you don't type it. `hyacinth build --explain-costs` lists every copy like this, and a plain build already warns about heap copies inside loops (help: make the param `take`).
-
-So whether a line moves or copies depends only on that line, never on code further down. Passing a value to a plain param just borrows it. To make a copy on purpose, use `x.copy()`. A loop never moves something from outside the loop.
+```hyacinth
+fn keepPrefix(take buf []byte, n int) []byte {
+    var out = buf
+    out.truncate(n)    // drop the suffix, keep the allocation
+    return out
+}
+```
 
 ### Cleanup with `drop`
 
@@ -634,7 +663,7 @@ struct TempFile {
     pub path str
 
     fn drop(mut self) {
-        io.remove(self.path) ?? {}       // drop can't fail, so it handles its own errors
+        io.remove(self.path) catch {}    // cleanup is best effort
     }
 }
 
@@ -654,86 +683,187 @@ fn tempDemo() ^void {
   ```
 
 - To end a value sooner, give it away (`f.close()`, which is a `take self` method) or put it in an inner block.
-- A type with `drop` can't be copied, and neither can anything that holds one. Where rule 2 would copy one, you get a compile error instead (help: take it).
+- A type with `drop` and any value containing one can't be copied. Transfer ownership with `take` or lend the value instead.
 - Drops and `defer`s run together, newest first.
 
 ---
 
-## 12. Views: borrowing without copying
+## 12. Borrowing with pointers and slices
 
-A **view** borrows part of something without copying it. Slices (`xs[a..b]`, `s[a..b]`) are views, and so is anything a `view` function returns:
+Use `*T` when the caller should be able to keep reading a value that belongs to someone else. For example, finding a path doesn't need to allocate a second string.
+
+```hyacinth
+fn firstPng(paths []str) ?*str {
+    for i, path in paths {
+        if path.endsWith(".png") { return &paths[i] }
+    }
+    return none
+}
+
+let path = firstPng(paths) ?? return
+print(path.len)
+let saved = path.copy()              // independent str
+```
+
+| you write | what it does |
+|---|---|
+| `&x` | borrow `x` for reading as a `*T` |
+| `&mut x` | borrow a `var` or `mut` parameter exclusively as a `*mut T` |
+| `*p` | access the pointed-to value. `*p = v` writes through a `*mut T` |
+| `?*T` | a pointer or `none`. A plain `*T` always points at something |
+
+A slice already is a borrow. A borrowed string or list carries a data address and a length. You can pass one directly to a read-only parameter. Storing a pointer keeps the borrow. Dereferencing never makes an owned copy of a buffer.
+
+```hyacinth
+let tail = data[10..]         // *[]byte
+let another = tail            // still borrows data
+let owned = tail.copy()       // []byte with independent storage
+let args = os.args()[1..]     // keeps the temporary list alive
+```
+
+**The compiler checks where the result comes from.** A method borrows from `self`. A free function borrows from every compatible borrowed parameter. This includes results that contain pointers, such as an iterator. You never write a lifetime.
 
 ```hyacinth
 pub struct Gallery {
     pub images []Image
 
-    pub fn largest(self) ?view Image => self.images.maxBy(i => i.area())
+    pub fn largest(self) ?*Image => self.images.maxBy(i => i.size.area())
+}
+
+pub fn longer(a str, b str) *str => if a.len >= b.len { &a } else { &b }
+```
+
+Both `a` and `b` must remain available while the result of `longer` is in use. This conservative rule can keep a parameter borrowed longer than strictly necessary, even if a particular implementation only returns part of the first input.
+
+`.`, operators, indexing and `"{p}"` all see through a pointer, so you rarely write `*`. A struct can hold pointers with nothing extra written:
+
+```hyacinth
+pub struct Words {
+    text *str
+
+    pub fn all(self) Iter[*str] { ... yield self.text[start..pos] ... }
+}
+
+fn firstWord(text str) ?str {
+    let words = Words{text: &text}
+    let w = words.all().first() ?? return none     // w is a *str into `text`
+    print("{w.len} bytes")
+    return w.copy()                                // the caller owns this string
 }
 ```
 
-- With `self`, the view borrows from `self`.
-- With no `self`, the view borrows from every param whose type could hold it. `longer(a, b) view str` keeps both `a` and `b` borrowed.
-- `view(a) T` says the result only ever comes from `a`, so the other params are free again as soon as the call returns:
+A `Words` built from `&text` borrows `text` until the last use of the struct or a result derived from it.
+
+- While a read-only pointer is in use, its source can't be changed, moved or dropped.
+- While a `*mut` to `x` is in use, nothing else can read or change `x`. This is the same exclusivity a `mut` param has.
+- A `*T` copies freely, like a number. A `*mut T` can't be copied, so giving one away moves it.
 
 ```hyacinth
-pub fn trimPrefix(s str, prefix str) view(s) str =>
-    if s.startsWith(prefix) { s[prefix.len..] } else { s }
+struct Cursor {
+    out *mut []byte
+    pos int = 0
+
+    fn put(mut self, b byte) {
+        self.out[self.pos] = b                     // writes into the caller's buffer
+        self.pos += 1
+    }
+}
+
+fn greet(mut buf []byte) {
+    var c = Cursor{out: &mut buf}
+    c.put(b'h')
+    // print(buf.len)    // ✗ compile error: `buf` is borrowed as *mut by `c`, which is still used below
+    c.put(b'i')
+    print(buf.len)       // ✓ c is done with buf
+}
 ```
 
-You can bind a view with `let`, read it, pass it to params, and return it as another view. If you *store* it (in a field, list, map or channel) or return it as a plain `T`, it gets copied, just like storing anything else you only borrow. While a view is alive, the thing it borrows from can't change. And there are no lifetime annotations: those only appear when a struct stores a reference ([§18](#18-going-faster-levels-1-to-3)).
+The compiler rejects `return &local` because the local ends when the function returns. Return the owned value itself. If several owners need independent lifetimes, use a handle ([§13](#13-trees-and-shared-ownership)).
 
-Slicing a temporary keeps the temporary alive as long as the view: `let args = os.args()[1..]`.
+A struct keeps all its pointer sources borrowed together. To release one source earlier, split the struct or copy the part you need. For links within a single collection, store an index.
+
+A raw pointer, `mem.Ptr[T]`, carries an unchecked address. Dereferencing one requires `unsafe` ([§18](#18-going-faster)).
 
 ---
 
-## 13. Sharing one thing between many places
+## 13. Trees and shared ownership
 
-Values have one owner, so two variables never see each other's changes. That's almost always what you want. When you *do* want one thing that several places see and change (a tree with parent links, a graph, a cache, a callback's state), you say so:
+### One owner for a tree
 
-| wrapper | what it is |
-|---|---|
-| `shared x` | refcounted and read-only |
-| `shared mut x` | refcounted and changeable, within **one** task |
-| `locked x` | refcounted and changeable **across** tasks, only inside a `lock` ([§16](#16-concurrency)) |
-| `weak T` | a link to a `shared mut` or `locked` that doesn't keep it alive |
-
-A handle works like a Go pointer. `.`, operators and `"{x}"` all see through it. `*x` is the value itself. `x = y` points the handle somewhere else, which needs `var`.
+A parent and a child can point to each other without owning each other. Let the tree own the nodes. Each node stores the IDs of its neighbours.
 
 ```hyacinth
-pub struct Node {
-    pub name     str
-    pub children []shared mut Node
-    pub parent   weak Node                // empty for the root
+type NodeId int
+
+struct Node {
+    name     str
+    parent   ?NodeId
+    children []NodeId
 }
 
-fn addChild(parent shared mut Node, name str) shared mut Node {
-    let child = shared mut Node{name, parent: weak(parent)}
-    parent.children.append(child)
-    return child
+struct Tree {
+    nodes []Node
+
+    fn addChild(mut self, parent NodeId, take name str) NodeId {
+        assert int(parent) >= 0 && int(parent) < self.nodes.len
+        let id = NodeId(self.nodes.len)
+        self.nodes.append(.{name, parent})
+        self.nodes[parent].children.append(id)
+        return id
+    }
 }
 
-fn path(node shared mut Node) str {
-    if let some(p) = node.parent { return "{path(p)}/{node.name}" }   // a weak reads like ?T
-    return node.name
+fn treeDemo() {
+    var tree = Tree{nodes: [Node{name: "photos"}]}
+    let root = NodeId(0)
+    let trips = tree.addChild(root, "trips")
+    let tokyo = tree.addChild(trips, "tokyo")
+    tree.nodes[tokyo].name = "tokyo-2026"
+    assert (tree.nodes[tokyo].parent ?? root) == trips
 }
 ```
 
-- Each access to a `shared mut` is exclusive while it lasts. A read borrows for its statement, or for a whole loop. It costs one flag check (like Rust's `RefCell`), never a lock. Overlapping accesses, such as appending to `node.children` while a loop is reading it, are a compile error where the compiler can see them and a panic where it can't.
-- Links that point back (to parents, owners, observers) should be `weak`, so they don't form cycles. Debug builds report anything still alive at exit, along with the line that made it.
-- Whether a `shared` refcount is atomic is decided for you: it's atomic only if the value reaches another task.
-- `==` compares values. `a.same(b)` asks whether two handles point to the same object.
+Appending may move the list's storage. The indices stay valid because nodes keep their positions. This tree only appends, and each ID belongs to one tree. If you need deletion and slot reuse, the standard library's `SlotMap[T]` checks a generation number on lookup so an old ID can't silently select a replacement.
 
-Here's a closure that keeps state between calls:
+### Independent owners
+
+A pointer only borrows. A strong handle keeps its object alive until the last strong handle goes away. Passing a handle to a plain parameter borrows it. Storing another strong handle increments the reference count.
+
+| need | tool |
+|---|---|
+| Several owners read one value | `shared x` |
+| Several tasks change one value | `locked x`, accessed in a `lock` block ([§16](#16-concurrency)) |
+| Aliases within one task need to change one value | `cell.Cell[T]` from `std/cell` |
+| An observer needs to find out whether an object still exists | `Weak[H]` from the standard library |
+
+`shared` allows read access through `.` and indexing. `a.same(b)` checks object identity. The compiler can use a non-atomic count for `shared` if it proves the handle stays within one task. Readers that finish inside a `scope` can usually borrow the original directly.
+
+### Observing an object
+
+A guest can outlive a room. `room.downgrade()` creates a weak handle. The type parameter in `Weak[H]` is the complete handle type, such as `shared Image`, `locked Room` or `cell.Cell[int]`. Calling `upgrade()` returns `none` for an empty or expired link, or a strong handle with exactly the original access rules.
 
 ```hyacinth
-fn makeCounter() fn() int {
-    let n = shared mut 0
-    return () => {
-        n += 1
-        return *n          // *n is the int; plain n is the handle
+struct Room {
+    name str
+}
+
+struct Guest {
+    room Weak[locked Room]
+}
+
+fn watch(room locked Room) Guest => .{room: room.downgrade()}
+
+fn printRoom(guest Guest) {
+    let room = guest.room.upgrade() ?? return
+    lock room as mut r {
+        print(r.name)
     }
 }
 ```
+
+Here `upgrade()` gives `?locked Room`. The check and the acquisition of a strong handle happen together, so the room stays alive even if another task releases its handle. Reading the name still requires the lock. Keep ownership in one direction when wiring up observers, since a cycle of strong handles keeps itself alive.
+
+For task-local aliases, `cell.new(0)` creates a `cell.Cell[int]`. `withMut` lends its contents exclusively for one callback and checks for overlapping access at runtime. A borrow can't escape that callback. Neither a cell nor a weak handle to one can cross tasks. A counter owned by a single closure needs no cell ([§6](#6-functions-and-closures)).
 
 ---
 
@@ -742,13 +872,13 @@ fn makeCounter() fn() int {
 ### Generics
 
 ```hyacinth
-fn largest[T: Ord](xs []T) ?view T {
+fn largest[T: Ord](xs []T) ?*T {
     if xs.len == 0 { return none }
     var best = 0
     for i in 1..xs.len {
         if xs[i] > xs[best] { best = i }
     }
-    return xs[best]
+    return &xs[best]
 }
 ```
 
@@ -760,12 +890,12 @@ Interfaces are structural, like Go's: any type with the right methods fits.
 
 ```hyacinth
 pub interface Encoder {
-    fn encode(self, image Image) Error^[]byte
+    fn encode(self, image Image) ^[]byte
     fn format(self) Format
 }
 
 struct PngEncoder {
-    pub fn encode(self, image Image) ^[]byte => try img.png.encode(image.pixels, image.w, image.h)
+    pub fn encode(self, image Image) ^[]byte => try img.png.encode(image.pixels, image.size.w, image.size.h)
     pub fn format(self) Format => .png
 }
 ```
@@ -777,30 +907,28 @@ How you use an interface decides what it costs:
 
 ### Closures that may fail
 
-A function-type param written `fn(T) ^U` takes its errors from whatever closure is passed in. So `map` can fail exactly when the closure can:
+`map`, `filter` and `parMap` accept both plain and fallible callbacks. A callback returning `^U` makes the operation fallible. A callback returning a plain value needs no error handling.
 
 ```hyacinth
 let doubled = sizes.map(x => x * 2)                        // can't fail: a plain []int, no try
-let encoded = try encoders.map(e => try e.encode(image))   // can fail: ^[][]byte
+let encoded = try encoders.map(e => try e.encode(image))   // try unwraps ^[][]byte
 ```
 
 `map`, `filter`, `parMap` and similar functions stop at the first error.
 
-### Adding methods to other types
+### Functions on other packages' types
 
-`extend` adds methods to a type from *another* package, including built-ins. Your own types get their methods in their own body.
+Write a package function when you want an operation on a type defined elsewhere. Importing a helper leaves the type's methods and interfaces unchanged.
 
 ```hyacinth
-extend []byte {
-    pub fn crc32(self) u32 { ... }
-}
-```
+pub fn crc32(data []byte) u32 { ... }
 
-An extension is only seen by its own package and by packages that import it. The type's own methods win over extensions. Operators and `Eq`/`Ord`/`Hash` can't come from an extension, so a map's keys behave the same in every package.
+let sum = crc32(data)
+```
 
 ### Iterators
 
-`yield` turns a function into an `Iter[T]`. It compiles to a small state machine: no heap allocation, no threads, and it inlines like a hand-written loop.
+`yield` lets you write an iterator as a loop. The compiler can represent the loop's state as a small struct. The item type tells callers whether each step produces an owned value or a borrow.
 
 ```hyacinth
 fn fib() Iter[u64] {
@@ -812,16 +940,17 @@ fn fib() Iter[u64] {
     }
 }
 
-fn chunks(data []byte, size int) Iter[[]byte] {
+fn chunks(data []byte, size int) Iter[*[]byte] {
+    assert size > 0
     var i = 0
     while i < data.len {
-        yield data[i..math.min(i + size, data.len)]   // views: no copies
+        yield data[i..math.min(i + size, data.len)]   // borrows data
         i += size
     }
 }
 ```
 
-Chains are lazy, and they fuse into one loop at compile time:
+Chains are lazy, so the compiler can fuse the steps into one loop.
 
 ```hyacinth
 let first10 = fib().take(10).collect()
@@ -934,7 +1063,7 @@ fn fetchAll(urls []str) ^void {
 }
 ```
 
-- If a task fails, its siblings are cancelled and the error comes out of the scope. A scope whose tasks can fail is a `^void` like any other, so it needs `try`, `catch` or `??`.
+- An unhandled error in any task cancels its siblings. The scope waits for them and reports the first failure. A fallible scope returns `^void`, so use `try`, `catch` or `match`.
 - `scope(timeout: 5s)` cancels whatever is still running after 5 seconds. `scope(shielded: true)` ignores cancellation from outside, for work that must finish.
 - A cancelled task gets `.cancelled` from its next blocking call. CPU-heavy loops check in themselves with `try ctx.check()`.
 - `spawn f(a, b)` passes arguments exactly like the call `f(a, b)`. There are no special rules to learn.
@@ -942,28 +1071,45 @@ fn fetchAll(urls []str) ^void {
 To get a value back from a task, keep its handle:
 
 ```hyacinth
-scope {
+try scope {
     let a = spawn readUpload("a.png")
     let b = spawn readUpload("b.png")
-    let (ia, ib) = try (a.wait(), b.wait())
+    let (ia, ib) = (a.wait(), b.wait())
 }
 ```
 
-A task whose handle you keep hands its error to `wait()` instead of to the scope. If the task can fail, dropping the handle without waiting on it is a compile error, so an error can never silently disappear.
+A handle lets you wait for a value early. Keeping or dropping it never changes who reports errors. If the task fails, `wait()` produces no value and control leaves the block through the failing scope. Handle a recoverable failure inside the task if its siblings should continue.
 
-For simple data parallelism, you don't need to write tasks at all: `files.parMap(f => f.crc32())`.
+For simple data parallelism, you can write `files.parMap(f => crc32(f))`.
 
 ### Data races are compile errors
 
-Tasks can **read** anything from outside their scope. They can't **change** it, and while they're reading it, the scope's own body can't change it either. To share changes between tasks, use one of these:
+Tasks can borrow inputs that live through the scope. The scope body can't change those inputs while the tasks use them. Here four tasks read one buffer. They need no copies or reference counts.
+
+```hyacinth
+fn uploadAll() ^void {
+    let logo = try io.readFile("logo.png")
+    try scope {
+        for i in 0..4 {
+            spawn uploadCopy(logo, "logo_{i}.png")
+        }
+    }
+}
+
+fn uploadCopy(data []byte, name str) ^void {
+    try io.writeFile(name, data)
+}
+```
+
+A child can't directly mutate an outer variable. To communicate changes, use channels, `locked` or atomics.
 
 **Channels**, which move data between tasks:
 
 ```hyacinth
 let (tx, rx) = chan[Job](cap: 64)
 tx <- job                 // send: the value moves into the channel
-for job in rx { }         // receive until the channel closes
-tx.close()
+tx.close()                // give up this sender before waiting for the end
+for job in rx { }         // drain buffered jobs, then finish
 ```
 
 A channel closes when every `Sender` has been closed or dropped. If you wait on a receive loop while still holding an open `Sender` for it, the loop could never end, so that's a compile error (help: `tx.close()` first).
@@ -973,7 +1119,7 @@ A channel closes when every `Sender` has been closed or dropped. If you wait on 
 ```hyacinth
 let cache = locked Map[str, int]{}
 lock cache as mut c {
-    if !c.contains(name) { c[name] = name.len }    // check-then-insert can't race
+    if !c.contains(name) { c[name.copy()] = name.len }    // the map owns its keys
 }
 
 lock alice as mut a, bob as mut b {               // two at once, always taken in one fixed order:
@@ -991,7 +1137,7 @@ let hits = sync.Atomic[int]{}
 hits.add(1, order: .relaxed)     // the default order is .seqCst
 ```
 
-There's no `sync.Mutex`, because `locked` *is* the mutex. And a `shared mut` can't be captured by `spawn` or sent on a channel. The compiler will tell you to use `locked` instead.
+A `lock` block releases its locks on exit. Pointers into the protected value can't escape the block. A `cell.Cell[T]` is local to one task, including when stored inside another value. Use `locked` if several tasks need access.
 
 ### `select`
 
@@ -1034,13 +1180,13 @@ Tests and benchmarks live next to the code:
 
 ```hyacinth
 test "crc32" {
-    assert b"123456789".crc32() == 0xCBF43926
+    assert crc32(b"123456789") == 0xCBF43926
 }
 
 bench "crc32, 1 MB" b => {
     let data = []byte.filled(MB, 0xAB)
     b.bytes(MB)                     // report throughput
-    b.loop(() => data.crc32())
+    b.loop(() => crc32(data))
 }
 ```
 
@@ -1048,68 +1194,56 @@ bench "crc32, 1 MB" b => {
 
 ---
 
-## 18. Going faster: levels 1 to 3
+## 18. Going faster
 
-None of this is needed for correct code. It's for when you want the last 2x. Features are grouped into **levels**, and you can lock a package to a level with `@level(.simple) pkg main`:
+Start with ordinary code, measure it, then tune the parts that matter. These levels organize the tour. Every package uses the same language.
 
-| level | name | adds |
-|---|---|---|
-| 0 | simple | everything above, sharing included |
-| 1 | tuned | `region` blocks |
-| 2 | refs | structs that store references |
-| 3 | metal | `unsafe`, raw pointers, SIMD, `@noAlloc`, C, volatile, `asm`, layout control |
+### Level 0. Everyday code
 
-### Level 0 speed you get for free
+- An `assert dst.len == src.len` before a loop can let the compiler prove both indices are in bounds.
+- Integer overflow panics in debug builds and wraps in release builds. Use `a.wrappingAdd(b)`, `a.saturatingAdd(b)` or `a.checkedAdd(b)` for behaviour that stays the same across builds. The checked form returns `?T`. Subtraction and multiplication use the same method families.
+- `cpu.has(.pclmul)` lets a binary choose an implementation for the current CPU.
+- `@noAlloc` is available in every package. The compiler rejects a function if it or a callee might allocate. A preallocated buffer can still be read or updated in place.
 
-- **Bounds checks are proven away, not turned off.** One `assert dst.len == src.len` before a loop removes the checks inside it.
-- **Integer overflow** panics in debug builds and wraps in release builds, like Rust. When you mean it, say so, and it behaves the same in every build: `+% -% *%` wrap, `+| -| *|` saturate, and `a.checkedAdd(b)` gives `?T`.
-- **`cpu.has(.pclmul)`** checks the running CPU once at startup, so one binary is fast on new CPUs and still correct on old ones.
+```hyacinth
+@noAlloc
+fn sumLengths(chunks [][]byte) int {
+    var n = 0
+    for c in chunks { n += c.len }
+    return n
+}
+```
 
-### Level 1: regions
+### Level 1. Explicit arenas
 
-Everything allocated inside a `region`, including by the functions it calls, is freed all at once when the block ends:
+An arena owns storage for temporary data and releases it together when dropped. Pass it to the operations that need scratch space. Other calls keep their usual allocator.
 
 ```hyacinth
 fn handleUpload(req http.Request) ^http.Response {
-    region {
-        let form  = try req.parseMultipart()
-        let file  = form["file"] ?? throw .noFile
-        let image = try decodeUpload(file)
-        let bytes = try JpegEncoder{}.encode(image)
-        return .{status: 200, body: bytes.copy()}     // the one way out: .copy()
-    }
+    let scratch = mem.newArena()
+    let form = try http.parseMultipart(req, alloc: scratch)
+    let file = form["file"] ?? throw UploadError.noFile
+    let image = try decodeUpload(file)
+    let small = img.resize(image, THUMB_SIZE, image.size.h * THUMB_SIZE / image.size.w)
+    let bytes = try JpegEncoder{}.encode(small)
+    return .{status: 200, body: bytes}
 }
 ```
 
-The region's result has to be `.copy()`'d out. Anything a call stores into state outside the region (a cache, a channel) goes on the normal heap automatically.
+Here the parsed form borrows storage from `scratch`. Returning it would outlive the arena, so the compiler rejects that. The encoder produces an independently owned buffer that moves straight into the response. Use `.copy()` when you need to keep bytes held by the arena.
 
-### Level 2: stored references
+### Level 2. Machine access
 
-This is the **only** place lifetimes appear:
-
-```hyacinth
-pub struct Words['src] {
-    text &'src str
-
-    pub fn all(self) Iter[&'src str] { ... yield &self.text[start..pos] ... }
-}
-```
-
-`.` sees through references. Write `*w` when you want the value itself, for example to keep it after the borrow ends.
-
-### Level 3: metal
+A raw pointer, `mem.Ptr[T]`, can be null or dangling. It can come from an integer or a C call. `mem.Ptr(&x)` converts a checked pointer into a raw address and discards its borrow tracking. Raw pointers never dereference automatically, and each dereference needs `unsafe`.
 
 ```hyacinth
-unsafe { mem.set(buf.ptr, 0, buf.len) }            // raw pointer: you promise it's valid
-unsafe { *p = v }                                  // raw pointers never auto-deref
+unsafe { mem.set(buf.ptr, 0, buf.len) }            // buf.ptr is a mem.Ptr[byte]: you promise it's valid
+unsafe { *p = v }                                  // p is a mem.Ptr[u32]: an unchecked write
 
-mem.volatileStore(mem.at[u32](0x10000000), u32(c)) // device memory
+unsafe { mem.volatileStore(mem.at[u32](0x10000000), u32(c)) } // device memory
 
 var acc = f32x8.splat(0)                           // SIMD: 8 f32s per instruction
 acc += f32x8.load(a[i..]) * f32x8.load(b[i..])
-
-@noAlloc                                           // compile error if this or anything it calls allocates
-fn sumLengths(chunks [][]byte) int { ... }
 
 @layout(.c) @packed                                // exact layout for file formats and devices
 struct BmpHeader {
@@ -1125,7 +1259,7 @@ struct CoreCounter {
 }
 ```
 
-**Calling C:** import a header directly. Calling into C is `unsafe`.
+**Calling C:** import a header directly. Calling into C is `unsafe`, and C's pointers come in as `mem.Ptr[T]`.
 
 ```hyacinth
 import (
@@ -1143,7 +1277,7 @@ pub fn thumbSize() int => THUMB_SIZE       // callable from C
 
 ## 19. Packages, visibility, tooling
 
-**Packages:** one folder is one package. Imports are paths (`"std/io"`, `"github.com/someone/lib"`), and remote imports are pinned in a lockfile. Import cycles aren't allowed. Each package compiles to a summary (its public types, inferred error sets, and whether it allocates), and importers read that summary instead of re-checking the code.
+**Packages.** One folder is one package. Imports are paths (`"std/io"`, `"github.com/someone/lib"`), and remote imports are pinned in a lockfile. Import cycles aren't allowed. Importers read a package summary containing public types, signatures and allocation information.
 
 **Visibility:**
 
@@ -1155,7 +1289,7 @@ pub fn thumbSize() int => THUMB_SIZE       // callable from C
 
 Visibility applies to fields and methods too. Outside its package, a struct can only be built if every private field has a default.
 
-**Package attributes** go on the `pkg` line: `@level(.simple)`, `@noRuntime` (no task scheduler, so `spawn` uses OS threads), `@allocator(.system)`.
+**Package attributes** go on the `pkg` line. `@noRuntime` runs spawned tasks on OS threads, and `@allocator(.system)` selects the system allocator.
 
 **Tooling:** one binary, like `go`.
 
@@ -1163,7 +1297,7 @@ Visibility applies to fields and methods too. Outside its package, a struct can 
 |---|---|
 | `hyacinth run` | build and run |
 | `hyacinth build` | build. Debug builds use a fast backend with every check on. Release builds always use LLVM with whole-program and link-time optimization |
-| `hyacinth build --explain-costs` | list every implicit copy, refcount, heap allocation and bounds check, by line |
+| `hyacinth build --explain-costs` | list copies, reference count operations, allocations and remaining bounds checks by line |
 | `hyacinth build --profile` | add profile-guided optimization |
 | `hyacinth test` / `hyacinth bench` | run tests and benchmarks |
 | `hyacinth fmt` | format: one style, no options |
@@ -1178,7 +1312,7 @@ Programs ship with a fast general-purpose allocator (mimalloc-class) instead of 
 Here's a parallel thumbnail generator: `thumbs cat.png dog.jpg ...`. It uses most of the language: channels, scopes, a worker per core, errors passed along as values, and a collector that needs no mutex.
 
 ```hyacinth
-fn worker[E: Encoder](jobs Receiver[Job], take results Sender[Error^Thumb], enc E) {
+fn worker[E: Encoder](jobs Receiver[Job], take results Sender[^Thumb], enc E) {
     for job in jobs {
         match job {
             .thumbnail{id, path}     => results <- makeThumb(id, path, THUMB_SIZE, enc)
@@ -1190,8 +1324,8 @@ fn worker[E: Encoder](jobs Receiver[Job], take results Sender[Error^Thumb], enc 
 
 fn makeThumb[E: Encoder](id str, path str, width int, enc E) ^Thumb {
     let image = try readUpload(path)
-    let small = img.resize(image, width, image.h * width / image.w)
-    return .{id, format: enc.format(), bytes: try enc.encode(small)}
+    let small = img.resize(image, width, image.size.h * width / image.size.w)
+    return .{id: id.copy(), format: enc.format(), bytes: try enc.encode(small)}
 }
 
 struct Stats {
@@ -1208,7 +1342,7 @@ fn main() ^void {
     }
 
     let (jobTx, jobRx) = chan[Job](cap: 64)
-    let (resTx, resRx) = chan[Error^Thumb](cap: 64)
+    let (resTx, resRx) = chan[^Thumb](cap: 64)
     var stats = Stats{}
     let start = time.now()
 
@@ -1220,7 +1354,7 @@ fn main() ^void {
 
         spawn {
             for i, path in paths {
-                jobTx <- .thumbnail{id: "thumb_{i}", path}
+                jobTx <- .thumbnail{id: "thumb_{i}", path: path.copy()}
             }
             jobTx.close()
         }
@@ -1245,6 +1379,8 @@ fn main() ^void {
     }
 }
 ```
+
+The producer copies each borrowed path into an owned job. `makeThumb` copies the borrowed ID into the result and moves the encoded bytes. Each worker sends failures as data, so a bad image leaves its siblings running. A failed write or timeout fails the scope.
 
 ---
 
