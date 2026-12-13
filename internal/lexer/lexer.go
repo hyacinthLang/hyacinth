@@ -7,6 +7,7 @@ import (
 
 const apos = '\''
 
+//go:generate go tool stringer -type=Kind
 type Kind int
 type Flags int
 type Token struct {
