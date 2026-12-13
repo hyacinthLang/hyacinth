@@ -39,6 +39,7 @@ func (r *Return) Pos() int {
 }
 
 func (r *Return) stmtNode() {}
+func (r *Return) exprNode() {}
 
 type LockItem struct {
 	X    Expr
@@ -86,6 +87,7 @@ func (x *Break) Pos() int {
 }
 
 func (x *Break) stmtNode() {}
+func (x *Break) exprNode() {}
 
 type Continue struct {
 	Tok   int
@@ -95,6 +97,7 @@ type Continue struct {
 func (x *Continue) Pos() int {
 	return x.Tok
 }
+func (x *Continue) exprNode() {}
 
 func (x *Continue) stmtNode() {}
 
@@ -108,6 +111,7 @@ func (x *Throw) Pos() int {
 }
 
 func (x *Throw) stmtNode() {}
+func (x *Throw) exprNode() {}
 
 type Yield struct {
 	Tok   int

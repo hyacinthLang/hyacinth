@@ -257,6 +257,32 @@ thumbName("cat")                     // cat_256.webp
 thumbName("cat", format: .png)       // cat_256.png
 ```
 
+### Variadic parameters
+
+Write `...` before a parameter's type to take any number of values. Inside the function, the parameter is a borrowed `[]T`:
+
+```hyacinth
+fn sum(xs ...int) int {
+    var total = 0
+    for x in xs { total += x }
+    return total
+}
+
+sum(1, 2, 3)                         // 6
+sum()                                // 0: xs is empty
+sum(nums...)                         // pass a list you already have
+```
+
+A variadic must be the last positional parameter, and a function can have only one. Parameters with defaults can come after it, because they're always passed by name:
+
+```hyacinth
+fn join(parts ...str, sep str = " ") str { ... }
+
+join("a", "b", "c", sep: ", ")       // a, b, c
+```
+
+A variadic can be `take` (`take xs ...T`) when the function keeps the list. It can't be `mut`, and it can't have a default. A spread argument like `nums...` must be the only argument in the variadic position. Function types can be variadic, as in `fn(...int) int`. Closures can't.
+
 ### Closures
 
 ```hyacinth
@@ -1289,7 +1315,11 @@ pub fn thumbSize() int => THUMB_SIZE       // callable from C
 
 Visibility applies to fields and methods too. Outside its package, a struct can only be built if every private field has a default.
 
-**Package attributes** go on the `pkg` line. `@noRuntime` runs spawned tasks on OS threads, and `@allocator(.system)` selects the system allocator.
+**Package attributes** go on the `pkg` line, before `pkg`. `@noRuntime` runs spawned tasks on OS threads, and `@allocator(.system)` selects the system allocator.
+
+```hyacinth
+@noRuntime pkg main
+```
 
 **Tooling:** one binary, like `go`.
 

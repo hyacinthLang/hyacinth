@@ -61,7 +61,7 @@ type FnDecl struct {
 	Params     []*Param
 	Attrs      []*Attr
 	TypeParams []*TypeParam
-	Arrow      Expr
+	ExprBody   Expr
 	Result     Expr
 	Body       *Block
 }
@@ -80,12 +80,11 @@ type TypeParam struct {
 func (x *TypeParam) Pos() int { return x.Name }
 
 type Field struct {
-	Vis      Vis
-	Attrs    []*Attr
-	Embedded bool
-	Name     int
-	Type     Expr
-	Default  Expr
+	Vis     Vis
+	Attrs   []*Attr
+	Name    int
+	Type    Expr
+	Default Expr
 }
 
 func (x *Field) Pos() int { return x.Name }
@@ -184,18 +183,6 @@ func (t *TypeDecl) Pos() int {
 }
 
 func (t *TypeDecl) declNode() {}
-
-type ExtendDecl struct {
-	Extend  int
-	Target  Expr
-	Methods []*FnDecl
-}
-
-func (e *ExtendDecl) Pos() int {
-	return e.Extend
-}
-
-func (e *ExtendDecl) declNode() {}
 
 type AttrDecl struct {
 	Attr    int

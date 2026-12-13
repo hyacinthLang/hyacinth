@@ -12,12 +12,32 @@ type parser struct {
 	Result lexer.Result
 	Pos    int
 	Errors []util.Error
+	// expression level
+	exprLev int
 }
 
-func Parse(res lexer.Result) (*ast.File, []util.Error) {
-	p := &parser{
-		Result: res,
+//func Parse(res lexer.Result) (*ast.File, []util.Error) {
+//	p := &parser{
+//		Result: res,
+//	}
+//}
+
+func (p *parser) parseList(open lexer.Kind, cl lexer.Kind, ea func()) (openIndex int, closeIndex int) {
+	openIndex = p.expect(open)
+	p.exprLev++
+	for !p.at(cl) && !p.at(lexer.EOF) {
+		x := p.Pos
+		ea()
+		if p.Pos == x && (!p.at(lexer.Comma) && !p.at(cl)) { // if position didnt move & cur tok isnt comma or close handle, element failed, ea() should handle that
+			p.advance()
+		}
+		if p.accept(lexer.Comma) == ast.NoTok {
+			break
+		}
 	}
+	closeIndex = p.expect(cl)
+	p.exprLev--
+	return
 }
 
 func (p *parser) cur() lexer.Kind {
@@ -67,7 +87,7 @@ func (p *parser) newlineBefore() bool {
 
 func (p *parser) isDeclStart(kind lexer.Kind) bool {
 	switch kind {
-	case lexer.Fn, lexer.Const, lexer.Struct, lexer.Enum, lexer.Interface, lexer.Type, lexer.Error, lexer.Extend, lexer.Test, lexer.Bench, lexer.Pub, lexer.At:
+	case lexer.Fn, lexer.Const, lexer.Struct, lexer.Enum, lexer.Interface, lexer.Type, lexer.Error, lexer.Test, lexer.Bench, lexer.Pub, lexer.At:
 		return true
 	default:
 		return false
@@ -99,8 +119,9 @@ func (p *parser) parseAttr() *ast.Attr {
 	if name == ast.NoTok {
 		return &ast.Attr{
 			Name: &ast.Bad{
-				Tok: name,
+				Tok: p.Pos,
 			},
+			At: at,
 		}
 	}
 	var expr ast.Expr = &ast.Ident{Tok: name}
@@ -111,6 +132,21 @@ func (p *parser) parseAttr() *ast.Attr {
 			X:    expr,
 			Name: sel,
 		}
+	}
+	var args []ast.Expr
+	if p.at(lexer.LParen) && !p.newlineBefore() {
+		p.advance()
+		for !p.at(lexer.EOF) && !p.at(lexer.RParen) {
+			x := p.parseExpr()
+			args = append(args, x)
+			p.accept(lexer.Comma)
+		}
+		p.expect(lexer.RParen)
+	}
+	return &ast.Attr{
+		At:   at,
+		Name: expr,
+		Args: args,
 	}
 }
 

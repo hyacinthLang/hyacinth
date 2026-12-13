@@ -88,9 +88,10 @@ func (c *Comptime) Pos() int {
 func (c *Comptime) exprNode() {}
 
 type Arg struct {
-	Name  int
-	Mode  ParamMode
-	Value Expr
+	Name   int
+	Mode   ParamMode
+	Value  Expr
+	Spread bool
 }
 
 func (x *Arg) Pos() int {
@@ -177,6 +178,8 @@ func (x *List) Pos() int {
 
 func (x *List) exprNode() {}
 
+// Tuple is both a tuple value `(1, "a")` and a tuple type `(A, B)`.
+// The type checker tells them apart by where the node appears.
 type Tuple struct {
 	LParen int
 	Elems  []Expr
@@ -239,6 +242,7 @@ func (x *Closure) exprNode() {}
 
 type Unary struct {
 	Op    lexer.Kind
+	Mut   bool
 	OpTok int
 	X     Expr
 }
@@ -374,18 +378,6 @@ func (x *Scope) Pos() int {
 }
 
 func (x *Scope) exprNode() {}
-
-type Region struct {
-	Tok  int
-	Args []*Arg
-	Body *Block
-}
-
-func (x *Region) Pos() int {
-	return x.Tok
-}
-
-func (x *Region) exprNode() {}
 
 type Unsafe struct {
 	Tok  int

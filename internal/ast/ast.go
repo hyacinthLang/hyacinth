@@ -61,7 +61,6 @@ type WrapKind int
 
 const (
 	Shared WrapKind = iota
-	SharedMut
 	Locked
 )
 
@@ -69,10 +68,7 @@ type QualKind int
 
 const (
 	QualShared QualKind = iota
-	QualSharedMut
 	QualLocked
-	QualWeak
-	QualView
 )
 
 type Attr struct {

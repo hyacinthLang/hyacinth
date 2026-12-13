@@ -45,7 +45,6 @@ const (
 	// `Kind`s between literalStart -> literalEnd are literals
 	literalStart
 	Ident
-	Lifetime // 'src
 	Int
 	Float
 	Duration //5ms, 500s, 50h
@@ -73,8 +72,6 @@ const (
 	Interface
 	Type
 	Error
-	Extend
-	Use
 	If
 	Else
 	Match
@@ -103,7 +100,6 @@ const (
 	As
 	With
 	Comptime
-	Region
 	Unsafe
 	True
 	False
@@ -126,23 +122,11 @@ const (
 	Multiply
 	Divide
 	Modulo
-	AddWrap
-	SubtractWrap
-	MultiplyWrap
-	AddSat
-	SubtractSat
-	MultiplySat
 	AddEqual
 	SubtractEqual
 	MultiplyEqual
 	DivideEqual
 	ModuloEqual
-	AddWrapEqual
-	SubtractWrapEqual
-	MultiplyWrapEqual
-	AddSatEqual
-	SubtractSatEqual
-	MultiplySatEqual
 	ShiftLeft
 	ShiftRight
 	ShiftLeftEqual
@@ -186,8 +170,6 @@ var keywords = map[string]Kind{
 	"interface": Interface,
 	"type":      Type,
 	"error":     Error,
-	"extend":    Extend,
-	"use":       Use,
 	"if":        If,
 	"else":      Else,
 	"match":     Match,
@@ -216,7 +198,6 @@ var keywords = map[string]Kind{
 	"as":        As,
 	"with":      With,
 	"comptime":  Comptime,
-	"region":    Region,
 	"unsafe":    Unsafe,
 	"true":      True,
 	"false":     False,
@@ -247,17 +228,11 @@ var ops = map[string]Kind{
 	".": Dot,
 	"@": At,
 
-	"+":  Add,
-	"-":  Subtract,
-	"*":  Multiply,
-	"/":  Divide,
-	"%":  Modulo,
-	"+%": AddWrap,
-	"-%": SubtractWrap,
-	"*%": MultiplyWrap,
-	"+|": AddSat,
-	"-|": SubtractSat,
-	"*|": MultiplySat,
+	"+": Add,
+	"-": Subtract,
+	"*": Multiply,
+	"/": Divide,
+	"%": Modulo,
 
 	"=":   Equal,
 	"+=":  AddEqual,
@@ -265,12 +240,6 @@ var ops = map[string]Kind{
 	"*=":  MultiplyEqual,
 	"/=":  DivideEqual,
 	"%=":  ModuloEqual,
-	"+%=": AddWrapEqual,
-	"-%=": SubtractWrapEqual,
-	"*%=": MultiplyWrapEqual,
-	"+|=": AddSatEqual,
-	"-|=": SubtractSatEqual,
-	"*|=": MultiplySatEqual,
 	"&=":  AndEqual,
 	"|=":  PipeEqual,
 	"^=":  CaretEqual,
@@ -611,19 +580,6 @@ func (l *lexer) lexNumber(start int) {
 	l.emit(kind, start)
 }
 
-func (l *lexer) lexLifetime(start int) {
-
-	l.pos++
-	if isLetter(l.peek(0)) {
-		for l.pos < len(l.src) && (isDigit(l.peek(0)) || isLetter(l.peek(0))) {
-			l.pos++
-		}
-		l.emit(Lifetime, start)
-	} else {
-		l.emit(Invalid, start)
-	}
-}
-
 func (l *lexer) lexByteStr(start int) {
 	l.pos += 2
 	esc := false
@@ -878,9 +834,6 @@ func Lex(src []byte) Result {
 			l.lexStr(start, false)
 		case c == apos && l.isCharLit():
 			l.lexChar(start)
-		case c == apos:
-			l.lexLifetime(start)
-
 		default:
 			l.lexOp(start)
 		}

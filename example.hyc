@@ -97,6 +97,7 @@ import (
 //              fn f(take x T)                  f keeps x. the caller gives it away
 //              fn f(take g fn(T) U)            f keeps the closure g (it escapes), so g owns what it captures
 //              fn f(x T, n int = 3)            n has a default, so callers pass it by name: f(x, n: 4)
+//              fn f(xs ...int)                 f takes any number of ints, seen inside as a borrowed []int
 //              fn f[T](x T)                    a generic function: works for any type T
 //              fn f[T: Ord](x T)               works for any T that has Ord's methods
 //              fn m(self)                      (in a type's body) a method, called as p.m()
@@ -149,6 +150,7 @@ import (
 //              x?.y                            x.y if x has a value, else none
 //              T(x)                            convert x to T: u32(i), Ms(1500). a ranged type checks a constant
 //                                              at compile time, and gives ^T for a runtime value
+//              f(xs...)                        pass an existing list as a variadic's arguments
 //              &x                              a pointer to x, as a *T
 //              &mut x                          a pointer to x that can write, as a *mut T
 //              *p                              access the pointed-to value. *p = v writes through *mut T

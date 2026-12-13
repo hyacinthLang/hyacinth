@@ -67,7 +67,6 @@ func (x *FnType) exprNode() {}
 type QualType struct {
 	Kind QualKind
 	Kw   int
-	From int
 	Elem Expr
 }
 
@@ -77,20 +76,9 @@ func (x *QualType) Pos() int {
 
 func (x *QualType) exprNode() {}
 
-type RefType struct {
-	Amp      int
-	Lifetime int
-	Elem     Expr
-}
-
-func (x *RefType) Pos() int {
-	return x.Amp
-}
-
-func (x *RefType) exprNode() {}
-
 type PtrType struct {
 	Star int
+	Mut  bool
 	Elem Expr
 }
 
