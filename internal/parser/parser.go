@@ -13,18 +13,122 @@ type parser struct {
 	Pos    int
 	Errors []util.Error
 	// expression level
-	exprLev int
+	exprLev       int
+	noBareClosure bool
 }
 
 //func Parse(res lexer.Result) (*ast.File, []util.Error) {
 //	p := &parser{
 //		Result: res,
 //	}
-//}
+
+func (p *parser) text(i int) string {
+	t := p.Result.Tokens[i]
+	return string(p.Result.Src[t.Start:t.End])
+}
+
+func (p *parser) peek(n int) lexer.Kind {
+	x := p.Pos + n
+	y := len(p.Result.Tokens)
+	if x >= y {
+		return p.Result.Tokens[y-1].Kind
+	}
+	return p.Result.Tokens[x].Kind
+}
+
+func (p *parser) atWord(s string) bool {
+	return p.at(lexer.Ident) && p.text(p.Pos) == s
+}
+
+func (p *parser) stopsAtNewline() bool {
+	return p.newlineBefore() && p.exprLev <= 0
+}
+
+// can this token begin an operand
+func (p *parser) canStartExpr() bool {
+	switch p.cur() {
+	case lexer.RParen, lexer.RBracket, lexer.RBrace, lexer.Comma, lexer.Colon, lexer.FatArrow, lexer.EOF, lexer.AddEqual, lexer.SubtractEqual, lexer.MultiplyEqual, lexer.DivideEqual, lexer.ModuloEqual, lexer.ShiftLeftEqual, lexer.ShiftRightEqual, lexer.AndEqual, lexer.PipeEqual, lexer.CaretEqual, lexer.Add, lexer.Divide, lexer.Modulo, lexer.ShiftLeft, lexer.ShiftRight, lexer.AndAnd, lexer.OrOr, lexer.QuestionQuestion, lexer.QuestionDot, lexer.Pipe, lexer.DotDotDot, lexer.Equal, lexer.EqualEqual, lexer.NotEqual, lexer.Lt, lexer.Gt, lexer.LtEqual, lexer.GtEqual:
+		return false
+	case lexer.LBrace:
+		if p.exprLev < 0 {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func (p *parser) findClose(i int) int {
+	depth := 0
+	for ; ; i++ {
+		switch p.Result.Tokens[i].Kind {
+		case lexer.LParen, lexer.LBrace, lexer.LBracket:
+			depth++
+		case lexer.RParen, lexer.RBrace, lexer.RBracket:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		case lexer.EOF:
+			return i
+		default:
+		}
+	}
+}
+
+func (p *parser) skipBalanced() int {
+	o := p.Pos
+	c := p.findClose(p.Pos)
+	p.Pos = c
+	if p.at(lexer.EOF) {
+		p.errorAt(o, "ran out of tokens")
+		return ast.NoTok
+	}
+	return p.advance()
+}
+
+func (p *parser) isClosureAhead() bool {
+	c := p.findClose(p.Pos)
+	if p.Result.Tokens[c].Kind == lexer.EOF {
+		return false
+	}
+	return p.Result.Tokens[c+1].Kind == lexer.FatArrow
+}
+
+func (p *parser) precOf(k lexer.Kind) int {
+	switch k {
+	case lexer.LeftArrow:
+		return 1
+	case lexer.OrOr:
+		return 2
+	case lexer.AndAnd:
+		return 3
+	case lexer.EqualEqual, lexer.NotEqual, lexer.Lt, lexer.Gt, lexer.LtEqual, lexer.GtEqual:
+		return 4
+	case lexer.QuestionQuestion:
+		return 5
+	case lexer.DotDot, lexer.DotDotEqual:
+		return 6
+	case lexer.Add, lexer.Subtract, lexer.Pipe, lexer.Caret:
+		return 7
+	case lexer.Multiply, lexer.Divide, lexer.Modulo, lexer.And, lexer.ShiftLeft, lexer.ShiftRight:
+		return 8
+	default:
+		return 0
+
+	}
+}
 
 func (p *parser) parseList(open lexer.Kind, cl lexer.Kind, ea func()) (openIndex int, closeIndex int) {
 	openIndex = p.expect(open)
+	r := p.noBareClosure
+	p.noBareClosure = false
 	p.exprLev++
+	defer func() {
+		p.exprLev--
+		p.noBareClosure = r
+	}()
 	for !p.at(cl) && !p.at(lexer.EOF) {
 		x := p.Pos
 		ea()
@@ -36,7 +140,6 @@ func (p *parser) parseList(open lexer.Kind, cl lexer.Kind, ea func()) (openIndex
 		}
 	}
 	closeIndex = p.expect(cl)
-	p.exprLev--
 	return
 }
 
@@ -104,57 +207,57 @@ func (p *parser) sync() {
 	}
 }
 
-func (p *parser) parseFile() *ast.File {
-	f := &ast.File{}
-	f.PkgTok = p.expect(lexer.Pkg)
-	f.Name = p.expect(lexer.Ident)
-	if p.at(lexer.Import) {
-		f.Imports = p.parseImports()
-	}
-}
+//func (p *parser) parseFile() *ast.File {
+//	f := &ast.File{}
+//	f.PkgTok = p.expect(lexer.Pkg)
+//	f.Name = p.expect(lexer.Ident)
+//	if p.at(lexer.Import) {
+//		f.Imports = p.parseImports()
+//	}
+//}
 
-func (p *parser) parseAttr() *ast.Attr {
-	at := p.advance()
-	name := p.expect(lexer.Ident)
-	if name == ast.NoTok {
-		return &ast.Attr{
-			Name: &ast.Bad{
-				Tok: p.Pos,
-			},
-			At: at,
-		}
-	}
-	var expr ast.Expr = &ast.Ident{Tok: name}
-	for p.at(lexer.Dot) {
-		p.advance()
-		sel := p.expect(lexer.Ident)
-		expr = &ast.Selector{
-			X:    expr,
-			Name: sel,
-		}
-	}
-	var args []ast.Expr
-	if p.at(lexer.LParen) && !p.newlineBefore() {
-		p.advance()
-		for !p.at(lexer.EOF) && !p.at(lexer.RParen) {
-			x := p.parseExpr()
-			args = append(args, x)
-			p.accept(lexer.Comma)
-		}
-		p.expect(lexer.RParen)
-	}
-	return &ast.Attr{
-		At:   at,
-		Name: expr,
-		Args: args,
-	}
-}
+//func (p *parser) parseAttr() *ast.Attr {
+//	at := p.advance()
+//	name := p.expect(lexer.Ident)
+//	if name == ast.NoTok {
+//		return &ast.Attr{
+//			Name: &ast.Bad{
+//				Tok: p.Pos,
+//			},
+//			At: at,
+//		}
+//	}
+//	var expr ast.Expr = &ast.Ident{Tok: name}
+//	for p.at(lexer.Dot) {
+//		p.advance()
+//		sel := p.expect(lexer.Ident)
+//		expr = &ast.Selector{
+//			X:    expr,
+//			Name: sel,
+//		}
+//	}
+//	var args []ast.Expr
+//	if p.at(lexer.LParen) && !p.newlineBefore() {
+//		p.advance()
+//		for !p.at(lexer.EOF) && !p.at(lexer.RParen) {
+//			x := p.parseExpr()
+//			args = append(args, x)
+//			p.accept(lexer.Comma)
+//		}
+//		p.expect(lexer.RParen)
+//	}
+//	return &ast.Attr{
+//		At:   at,
+//		Name: expr,
+//		Args: args,
+//	}
+//}
 
 func (p *parser) parseImports() []*ast.Import {
 	p.advance()
 	p.expect(lexer.LParen)
 	res := []*ast.Import{}
-	for !p.at(lexer.RParen) || !p.at(lexer.EOF) {
+	for !p.at(lexer.RParen) && !p.at(lexer.EOF) {
 		alias := p.accept(lexer.Ident)
 		path := p.expect(lexer.Str)
 		if path == ast.NoTok {
@@ -169,3 +272,31 @@ func (p *parser) parseImports() []*ast.Import {
 	p.expect(lexer.RParen)
 	return res
 }
+
+func isTypeLIke(x ast.Expr) bool {
+	switch x.(type) {
+	case *ast.Ident, *ast.Selector, *ast.Index, *ast.DotName, *ast.ListType, *ast.ArrayType:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *parser) parseBlock() *ast.Block {
+	if !p.at(lexer.LBrace) {
+		p.errorAt(p.Pos, "expected {, got %q", p.text(p.Pos))
+		return &ast.Block{
+			LBrace: ast.NoTok,
+			RBrace: ast.NoTok,
+		}
+	}
+	lb := p.Pos
+	rb := p.skipBalanced()
+	p.errorAt(lb, "blocks are not supported yet")
+	return &ast.Block{
+		LBrace: lb,
+		RBrace: rb,
+	}
+}
+
+
