@@ -119,7 +119,7 @@ const (
 	FatArrow
 	Add
 	Subtract
-	Multiply
+	Star
 	Divide
 	Modulo
 	AddEqual
@@ -230,7 +230,7 @@ var ops = map[string]Kind{
 
 	"+": Add,
 	"-": Subtract,
-	"*": Multiply,
+	"*": Star,
 	"/": Divide,
 	"%": Modulo,
 

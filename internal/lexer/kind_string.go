@@ -84,7 +84,7 @@ func _() {
 	_ = x[FatArrow-73]
 	_ = x[Add-74]
 	_ = x[Subtract-75]
-	_ = x[Multiply-76]
+	_ = x[Star-76]
 	_ = x[Divide-77]
 	_ = x[Modulo-78]
 	_ = x[AddEqual-79]
@@ -122,9 +122,9 @@ func _() {
 	_ = x[DotDotDot-111]
 }
 
-const _Kind_name = "InvalidEOFliteralStartIdentIntFloatDurationCharByteCharStrByteStrRawStrStrStartStrMidStrEndFmtSpecliteralEndkeywordStartPkgImportConstLetVarFnPubStructEnumInterfaceTypeErrorIfElseMatchForInWhileReturnBreakContinueDeferThrowTryCatchYieldAssertTestBenchMutTakeSharedLockedSpawnScopeSelectLockAsWithComptimeUnsafeTrueFalseNonekeywordEndLParenRParenLBracketRBracketLBraceRBraceCommaColonDotAtFatArrowAddSubtractMultiplyDivideModuloAddEqualSubtractEqualMultiplyEqualDivideEqualModuloEqualShiftLeftShiftRightShiftLeftEqualShiftRightEqualEqualEqualNotEqualLtEqualGtEqualCaretQuestionQuestionQuestionDotDotDotDotDotEqualLeftArrowAndAndOrOrTildeEqualLtGtBangQuestionAndPipeAndEqualPipeEqualCaretEqualDotDotDot"
+const _Kind_name = "InvalidEOFliteralStartIdentIntFloatDurationCharByteCharStrByteStrRawStrStrStartStrMidStrEndFmtSpecliteralEndkeywordStartPkgImportConstLetVarFnPubStructEnumInterfaceTypeErrorIfElseMatchForInWhileReturnBreakContinueDeferThrowTryCatchYieldAssertTestBenchMutTakeSharedLockedSpawnScopeSelectLockAsWithComptimeUnsafeTrueFalseNonekeywordEndLParenRParenLBracketRBracketLBraceRBraceCommaColonDotAtFatArrowAddSubtractStarDivideModuloAddEqualSubtractEqualMultiplyEqualDivideEqualModuloEqualShiftLeftShiftRightShiftLeftEqualShiftRightEqualEqualEqualNotEqualLtEqualGtEqualCaretQuestionQuestionQuestionDotDotDotDotDotEqualLeftArrowAndAndOrOrTildeEqualLtGtBangQuestionAndPipeAndEqualPipeEqualCaretEqualDotDotDot"
 
-var _Kind_index = [...]uint16{0, 7, 10, 22, 27, 30, 35, 43, 47, 55, 58, 65, 71, 79, 85, 91, 98, 108, 120, 123, 129, 134, 137, 140, 142, 145, 151, 155, 164, 168, 173, 175, 179, 184, 187, 189, 194, 200, 205, 213, 218, 223, 226, 231, 236, 242, 246, 251, 254, 258, 264, 270, 275, 280, 286, 290, 292, 296, 304, 310, 314, 319, 323, 333, 339, 345, 353, 361, 367, 373, 378, 383, 386, 388, 396, 399, 407, 415, 421, 427, 435, 448, 461, 472, 483, 492, 502, 516, 531, 541, 549, 556, 563, 568, 584, 595, 601, 612, 621, 627, 631, 636, 641, 643, 645, 649, 657, 660, 664, 672, 681, 691, 700}
+var _Kind_index = [...]uint16{0, 7, 10, 22, 27, 30, 35, 43, 47, 55, 58, 65, 71, 79, 85, 91, 98, 108, 120, 123, 129, 134, 137, 140, 142, 145, 151, 155, 164, 168, 173, 175, 179, 184, 187, 189, 194, 200, 205, 213, 218, 223, 226, 231, 236, 242, 246, 251, 254, 258, 264, 270, 275, 280, 286, 290, 292, 296, 304, 310, 314, 319, 323, 333, 339, 345, 353, 361, 367, 373, 378, 383, 386, 388, 396, 399, 407, 411, 417, 423, 431, 444, 457, 468, 479, 488, 498, 512, 527, 537, 545, 552, 559, 564, 580, 591, 597, 608, 617, 623, 627, 632, 637, 639, 641, 645, 653, 656, 660, 668, 677, 687, 696}
 
 func (i Kind) String() string {
 	if i < 0 || i > 111 {

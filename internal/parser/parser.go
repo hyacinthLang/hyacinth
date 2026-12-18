@@ -112,7 +112,7 @@ func (p *parser) precOf(k lexer.Kind) int {
 		return 6
 	case lexer.Add, lexer.Subtract, lexer.Pipe, lexer.Caret:
 		return 7
-	case lexer.Multiply, lexer.Divide, lexer.Modulo, lexer.And, lexer.ShiftLeft, lexer.ShiftRight:
+	case lexer.Star, lexer.Divide, lexer.Modulo, lexer.And, lexer.ShiftLeft, lexer.ShiftRight:
 		return 8
 	default:
 		return 0
@@ -273,7 +273,7 @@ func (p *parser) parseImports() []*ast.Import {
 	return res
 }
 
-func isTypeLIke(x ast.Expr) bool {
+func isTypeLike(x ast.Expr) bool {
 	switch x.(type) {
 	case *ast.Ident, *ast.Selector, *ast.Index, *ast.DotName, *ast.ListType, *ast.ArrayType:
 		return true
@@ -299,4 +299,104 @@ func (p *parser) parseBlock() *ast.Block {
 	}
 }
 
+func (p *parser) parseType() ast.Expr {
+	c := p.cur()
+	switch c {
+	case lexer.Star:
+		star := p.advance()
+		mut := p.accept(lexer.Mut) != ast.NoTok
+		return &ast.PtrType{
+			Star: star,
+			Mut:  mut,
+			Elem: p.parseType(),
+		}
+	case lexer.Shared, lexer.Locked:
+		// in a js world i could just do this -> ast.QualKind(int(p.at(lexer.Locked)))
+		kind := ast.QualShared
+		if c == lexer.Locked {
+			kind = ast.QualLocked
+		}
+		kw := p.advance()
+		return &ast.QualType{
+			Kind: kind,
+			Kw:   kw,
+			Elem: p.parseType(),
+		}
+	case lexer.Question:
+		return &ast.OptionalType{
+			Question: p.advance(),
+			Elem:     p.parseType(),
+		}
+	case lexer.Caret:
+		return &ast.ErrorType{
+			Set:   nil,
+			Caret: p.advance(),
+			Elem:  p.parseType(),
+		}
+	case lexer.LBracket:
+		lb := p.advance()
+		if p.accept(lexer.RBracket) != ast.NoTok {
+			return &ast.ListType{
+				LBracket: lb,
+				Elem:     p.parseType(),
+			}
+		} else if n := p.expect(lexer.Int); n != ast.NoTok {
+			p.expect(lexer.RBracket)
+			return &ast.ArrayType{
+				LBracket: lb,
+				Len:      &ast.Literal{Tok: n},
+				Elem:     p.parseType(),
+			}
+		}
+		return &ast.Bad{
+			Tok: lb,
+		}
+	case lexer.LParen:
+		elems := []ast.Expr{}
+		lp, rp := p.parseList(lexer.LParen, lexer.RParen, func() {
+			elems = append(elems, p.parseType())
+		})
+		return &ast.Tuple{
+			LParen: lp,
+			Elems:  elems,
+			RParen: rp,
+		}
+	case lexer.Ident:
+		var t ast.Expr = &ast.Ident{Tok: p.advance()}
+		for {
+			if p.at(lexer.Dot) && p.peek(1) == lexer.Ident {
+				p.advance()
+				t = &ast.Selector{X: t, Name: p.advance()}
+			} else if p.at(lexer.LBracket) && !p.newlineBefore() {
+				var args []ast.Expr
+				lb, rb := p.parseList(lexer.LBracket, lexer.RBracket, func() {
+					args = append(args, p.parseType())
+				})
+				t = &ast.Index{
+					X:        t,
+					LBracket: lb,
+					Indices:  args,
+					RBracket: rb,
+				}
+			} else if p.at(lexer.Caret) && !p.newlineBefore() {
+				caret := p.advance()
+				return &ast.ErrorType{
+					Set:   t,
+					Caret: caret,
+					Elem:  p.parseType(),
+				}
+			} else {
+				return t
+			}
+		}
+	default:
+		p.errorAt(p.Pos, "expected a type, got %q", p.text(p.Pos))
+		return &ast.Bad{Tok: p.Pos}
+	}
+}
 
+func canStartType(x lexer.Kind) {
+	switch x {
+	case lexer.Ident, lexer.LBracket, lexer.LParen, lexer.Question, lexer.Caret, lexer.Star, lexer.Shared, lexer.Locked, lexer.Fn:
+	}
+}
